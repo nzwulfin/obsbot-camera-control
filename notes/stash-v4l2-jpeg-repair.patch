@@ -1,0 +1,261 @@
+diff --git a/src/gui/FilterPreviewWidget.cpp b/src/gui/FilterPreviewWidget.cpp
+index a21e22a..33aa95f 100644
+--- a/src/gui/FilterPreviewWidget.cpp
++++ b/src/gui/FilterPreviewWidget.cpp
+@@ -206,9 +206,14 @@ void FilterPreviewWidget::updateVideoFrame(const QVideoFrame &frame)
+         return;
+     }
+ 
++    // Try to convert frame to image, with JPEG repair fallback
+     QImage image = copy.toImage();
+     if (image.isNull()) {
+-        return;
++        // Attempt to repair malformed JPEG data
++        image = repairAndConvertJpegFrame(copy);
++        if (image.isNull()) {
++            return;
++        }
+     }
+ 
+     if (image.format() != QImage::Format_RGBA8888) {
+@@ -221,6 +226,68 @@ void FilterPreviewWidget::updateVideoFrame(const QVideoFrame &frame)
+     update();
+ }
+ 
++QImage FilterPreviewWidget::repairAndConvertJpegFrame(const QVideoFrame &frame)
++{
++    // Get raw frame data
++    QVideoFrame mutableFrame(frame);
++    if (!mutableFrame.map(QVideoFrame::ReadOnly)) {
++        return QImage();
++    }
++
++    // Get the raw JPEG data
++    const uchar *data = mutableFrame.bits(0);
++    int dataSize = mutableFrame.mappedBytes(0);
++    
++    if (!data || dataSize < 10) {
++        mutableFrame.unmap();
++        return QImage();
++    }
++    
++    // Check if it's JPEG data (starts with 0xFF 0xD8)
++    if (data[0] != 0xFF || data[1] != 0xD8) {
++        mutableFrame.unmap();
++        return QImage(); // Not JPEG data
++    }
++    
++    // Create a modifiable copy of the data
++    QByteArray jpegData(reinterpret_cast<const char*>(data), dataSize);
++    mutableFrame.unmap();
++    
++    // Check if EOI marker (0xFF 0xD9) is present at the end
++    bool needsRepair = false;
++    if (jpegData.size() >= 2) {
++        int lastIdx = jpegData.size() - 1;
++        int secondLastIdx = jpegData.size() - 2;
++        
++        if (static_cast<uchar>(jpegData[secondLastIdx]) != 0xFF || 
++            static_cast<uchar>(jpegData[lastIdx]) != 0xD9) {
++            needsRepair = true;
++        }
++    } else {
++        needsRepair = true;
++    }
++    
++    // Add EOI marker if missing
++    if (needsRepair) {
++        // Remove any trailing zeros or garbage
++        while (jpegData.size() > 2 && jpegData.at(jpegData.size() - 1) == 0) {
++            jpegData.chop(1);
++        }
++        
++        // Add proper EOI marker
++        jpegData.append(static_cast<char>(0xFF));
++        jpegData.append(static_cast<char>(0xD9));
++    }
++    
++    // Try to load the repaired JPEG
++    QImage image;
++    if (image.loadFromData(jpegData, "JPEG")) {
++        return image;
++    }
++    
++    return QImage(); // Still failed
++}
++
+ void FilterPreviewWidget::initializeGL()
+ {
+     initializeOpenGLFunctions();
+diff --git a/src/gui/FilterPreviewWidget.h b/src/gui/FilterPreviewWidget.h
+index 39a3225..73fcd48 100644
+--- a/src/gui/FilterPreviewWidget.h
++++ b/src/gui/FilterPreviewWidget.h
+@@ -95,6 +95,7 @@ private:
+     void renderToCurrentTarget(const QSize &targetSize);
+     void applyEffectsUniforms();
+     QVector3D srgbColorToLinearVec3(const QColor &color) const;
++    QImage repairAndConvertJpegFrame(const QVideoFrame &frame);
+ 
+     QSizeF frameAspectSize() const;
+     void cleanupGLResources();
+diff --git a/uninstall.sh b/uninstall.sh
+index d79c675..e509b77 100755
+--- a/uninstall.sh
++++ b/uninstall.sh
+@@ -22,17 +22,18 @@ else
+     NC=''
+ fi
+ 
+-# Configuration - must match build.sh
+-INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+-DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+-ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/obsbot-control"
++# Configuration - paths for ~/bin installation
++INSTALL_DIR="$HOME/bin"
++LIBRARY_DIR="$HOME/.local/lib"
++DESKTOP_DIR="$HOME/.local/share/applications"
++CONFIG_DIR="$HOME/.config/obsbot-control"
++SNAPSHOT_DIR="$HOME/Pictures/obsbot-control"
+ 
+ # Print colored message
+ print_msg() {
+     local color=$1
+     shift
+-    echo -e "${color}$@${NC}"
++    echo -e "${color}$*${NC}"
+ }
+ 
+ # Show usage information
+@@ -46,8 +47,8 @@ show_usage() {
+     echo -e "  Removes OBSBOT Control files from your system:"
+     echo -e "  - ${BLUE}$INSTALL_DIR/obsbot-gui${NC}"
+     echo -e "  - ${BLUE}$INSTALL_DIR/obsbot-cli${NC}"
++    echo -e "  - ${BLUE}$LIBRARY_DIR/libdev.so*${NC}"
+     echo -e "  - ${BLUE}$DESKTOP_DIR/obsbot-control.desktop${NC}"
+-    echo -e "  - ${BLUE}$ICON_DIR/obsbot-control.svg${NC}"
+     echo -e "  - ${BLUE}$CONFIG_DIR/settings.conf${NC}"
+     echo -e "  - ${BLUE}$CONFIG_DIR/${NC} (if empty after removing config file)"
+     echo -e ""
+@@ -86,6 +87,23 @@ remove_file() {
+     fi
+ }
+ 
++# Check for snapshots and ask user
++check_snapshots() {
++    if [ -d "$SNAPSHOT_DIR" ]; then
++        echo
++        print_msg "$YELLOW" "📸 Found snapshot directory: $SNAPSHOT_DIR"
++        read -p "Remove snapshot images? [y/N] " -n 1 -r
++        echo
++        if [[ $REPLY =~ ^[Yy]$ ]]; then
++            return 0  # Remove snapshots
++        else
++            print_msg "$BLUE" "Keeping snapshot images"
++            return 1  # Keep snapshots
++        fi
++    fi
++    return 1  # No snapshots directory
++}
++
+ # Perform uninstallation
+ do_uninstall() {
+     print_msg "$GREEN" "🗑️  Uninstalling OBSBOT Control..."
+@@ -93,6 +111,12 @@ do_uninstall() {
+ 
+     local removed=0
+     local not_found=0
++    local remove_snapshots=false
++
++    # Check for snapshots
++    if check_snapshots; then
++        remove_snapshots=true
++    fi
+ 
+     # Remove GUI binary
+     if remove_file "$INSTALL_DIR/obsbot-gui" "GUI application"; then
+@@ -108,15 +132,40 @@ do_uninstall() {
+         not_found=$((not_found + 1))
+     fi
+ 
+-    # Remove desktop launcher
+-    if remove_file "$DESKTOP_DIR/obsbot-control.desktop" "Desktop launcher"; then
++    # Remove backup binaries (if wrapper scripts were used)
++    if remove_file "$INSTALL_DIR/obsbot-gui.bin" "GUI application (original)"; then
+         removed=$((removed + 1))
+     else
+         not_found=$((not_found + 1))
+     fi
+ 
+-    # Remove icon
+-    if remove_file "$ICON_DIR/obsbot-control.svg" "Application icon"; then
++    if remove_file "$INSTALL_DIR/obsbot-cli.bin" "CLI tool (original)"; then
++        removed=$((removed + 1))
++    else
++        not_found=$((not_found + 1))
++    fi
++
++    # Remove SDK library and symlinks
++    if remove_file "$LIBRARY_DIR/libdev.so.1.0.2" "SDK library"; then
++        removed=$((removed + 1))
++    else
++        not_found=$((not_found + 1))
++    fi
++
++    if remove_file "$LIBRARY_DIR/libdev.so.1" "SDK library symlink"; then
++        removed=$((removed + 1))
++    else
++        not_found=$((not_found + 1))
++    fi
++
++    if remove_file "$LIBRARY_DIR/libdev.so" "SDK library symlink"; then
++        removed=$((removed + 1))
++    else
++        not_found=$((not_found + 1))
++    fi
++
++    # Remove desktop launcher
++    if remove_file "$DESKTOP_DIR/obsbot-control.desktop" "Desktop launcher"; then
+         removed=$((removed + 1))
+     else
+         not_found=$((not_found + 1))
+@@ -129,6 +178,13 @@ do_uninstall() {
+         not_found=$((not_found + 1))
+     fi
+ 
++    # Remove snapshots if requested
++    if [ "$remove_snapshots" = true ] && [ -d "$SNAPSHOT_DIR" ]; then
++        rm -rf "$SNAPSHOT_DIR"
++        print_msg "$GREEN" "✓ Removed snapshot directory"
++        removed=$((removed + 1))
++    fi
++
+     # Try to remove config directory if it's empty
+     if [ -d "$CONFIG_DIR" ]; then
+         # Check if directory is empty (no files, no hidden files)
+@@ -167,8 +223,11 @@ do_uninstall() {
+ 
+     echo ""
+     print_msg "$BLUE" "Note: Shell PATH modifications (if any) were NOT removed."
+-    print_msg "$NC" "If you added ~/.local/bin to your PATH, you may want to remove that line from:"
++    print_msg "$NC" "If you added ~/bin to your PATH, you may want to remove that line from:"
+     print_msg "$YELLOW" "  ~/.bashrc or ~/.zshrc"
++    echo ""
++    print_msg "$BLUE" "System Qt6 packages were not removed. Run the following to remove them:"
++    print_msg "$YELLOW" "  sudo dnf remove qt6-qtbase qt6-qtbase-gui qt6-qtmultimedia qt6-qtwayland"
+ }
+ 
+ # Main script logic
+@@ -187,8 +246,10 @@ main() {
+         files=(
+             "$INSTALL_DIR/obsbot-gui:GUI application"
+             "$INSTALL_DIR/obsbot-cli:CLI tool"
++            "$LIBRARY_DIR/libdev.so.1.0.2:SDK library"
++            "$LIBRARY_DIR/libdev.so.1:SDK library symlink"
++            "$LIBRARY_DIR/libdev.so:SDK library symlink"
+             "$DESKTOP_DIR/obsbot-control.desktop:Desktop launcher"
+-            "$ICON_DIR/obsbot-control.svg:Application icon"
+             "$CONFIG_DIR/settings.conf:Configuration file"
+         )
+ 
