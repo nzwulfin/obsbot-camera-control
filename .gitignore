@@ -3,6 +3,7 @@
 build-*/
 cmake-build-*/
 bin/
+dist/
 
 # Qt generated files
 *_autogen/
